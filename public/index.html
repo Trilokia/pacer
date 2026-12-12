@@ -6,8 +6,13 @@
 <title>Pacer</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='4' fill='%232f5bd7'/%3E%3Crect x='3' y='3' width='3' height='10' rx='1' fill='white'/%3E%3Crect x='7' y='3' width='3' height='6' rx='1' fill='white'/%3E%3Crect x='11' y='3' width='2' height='8' rx='1' fill='white'/%3E%3C/svg%3E">
 <script>
-  // Apply a chosen theme before the page draws, so it does not flash.
-  try { var t = localStorage.getItem('dash.theme'); if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t; } catch (e) {}
+  // Set the colours before the page draws, so they do not flash. app.js has the same rules.
+  (function () {
+    var root = document.documentElement.dataset, t, c;
+    try { t = localStorage.getItem('dash.theme'); c = localStorage.getItem('dash.scheme'); } catch (e) {}
+    root.theme = t === 'light' || t === 'dark' ? t : matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    root.scheme = c === 'beige' || c === 'teal' ? c : 'blue';
+  })();
 </script>
 <link rel="stylesheet" href="style.css">
 </head>
@@ -20,20 +25,21 @@
       <p id="stats" class="muted"></p>
     </div>
   </div>
+  <input id="search" class="search" type="search" placeholder="Search tasks" aria-label="Search tasks">
   <div class="top-actions">
-    <button id="usage" class="usage" title="Usage and budgets"></button>
-    <button id="usage-refresh" class="btn ghost icon" title="Refresh usage: read your Claude limits again now" aria-label="Refresh usage" data-busy="…" hidden>↻</button>
-    <select id="usage-mode" class="mode-pick" title="How careful agents are with your Claude limit. Details are in Usage and budgets." aria-label="Usage mode" hidden>
-      <option value="saver">Usage: Saver</option>
-      <option value="balanced">Usage: Balanced</option>
-      <option value="full">Usage: Full power</option>
-    </select>
-    <span class="top-gap"></span>
-    <button id="btn-theme" class="btn ghost icon" title="Switch theme" aria-label="Switch theme"></button>
-    <button id="btn-settings" class="btn ghost">Settings</button>
-    <button id="btn-link" class="btn">Link project</button>
-    <button id="btn-plan" class="btn" hidden title="See how much of your Claude limit each project's tasks will take, and run them one project after another">Plan a run</button>
-    <button id="btn-suggest" class="btn" hidden title="Let Claude look at your projects and suggest what to do next">AI suggestions</button>
+    <button id="usage" class="usage" hidden></button>
+    <button id="btn-theme" class="btn icon" title="Switch theme" aria-label="Switch theme"></button>
+    <div class="more-wrap">
+      <button id="btn-more" class="btn" aria-expanded="false" aria-controls="more">More</button>
+      <div id="more" class="menu" hidden>
+        <h2>Plan your work</h2>
+        <button id="btn-suggest" hidden><strong>AI suggestions</strong><span>Ideas for what to do next</span></button>
+        <button id="btn-plan" hidden><strong>Plan a run</strong><span>Run many tasks within your limit</span></button>
+        <h2>Set up Pacer</h2>
+        <button id="btn-usage"><strong>Usage</strong><span>Today, this week and this month</span></button>
+        <button id="btn-settings"><strong>Settings</strong><span>Colours, agents, limits and notifications</span></button>
+      </div>
+    </div>
     <button id="btn-new" class="btn primary">New task</button>
   </div>
 </header>
@@ -52,6 +58,13 @@
     <nav id="projects"></nav>
   </aside>
   <main>
+    <section id="needs" class="needs" aria-labelledby="needs-title" hidden>
+      <div>
+        <h2 id="needs-title"></h2>
+        <p>Check what was done, then mark it done or ask for changes.</p>
+      </div>
+      <button id="needs-next" class="btn review">Review next</button>
+    </section>
     <div class="board-head">
       <h2 id="board-title">All projects</h2>
       <div id="board-sub" class="muted"></div>
@@ -65,6 +78,7 @@
   <section class="drawer" role="dialog" aria-label="Task details">
     <div id="d-head" class="d-head"></div>
     <div class="d-scroll">
+      <div id="d-title"></div>
       <div id="d-fields"></div>
       <div id="d-actions" class="d-actions"></div>
       <div id="d-follow"></div>
@@ -78,7 +92,7 @@
 </div>
 
 <dialog id="dlg"></dialog>
-<div id="toast" class="toast" hidden></div>
+<div id="toast" class="toast" role="status" popover="manual" hidden></div>
 
 <script src="app.js"></script>
 </body>

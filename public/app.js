@@ -41,6 +41,11 @@ function dur(ms) {
   return `${Math.floor(s / 3600)}h ${String(Math.floor((s % 3600) / 60)).padStart(2, '0')}m`;
 }
 
+function until(ts) {
+  const m = Math.max(1, Math.round((ts - Date.now()) / 60000));
+  return m < 60 ? `in ${m}m` : m < 48 * 60 ? `in ${Math.round(m / 60)}h` : `in ${Math.round(m / 1440)}d`;
+}
+
 const clock = (ts) => new Date(ts).toLocaleTimeString('en-IN', { hour12: false });
 const firstLine = (s) => String(s || '').split('\n').find((l) => l.trim()) || '';
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
@@ -62,12 +67,16 @@ function meter(label, st) {
 }
 
 let toastTimer;
-function toast(msg) {
+// With `undo` the message has an Undo button and stays a little longer.
+function toast(msg, undo) {
   const el = $('#toast');
-  el.textContent = msg;
+  const hide = () => { el.hidden = true; if (el.matches(':popover-open')) el.hidePopover(); };
+  hide(); // shown afresh, so it lands on top of a dialog opened since
+  el.replaceChildren(h('span', null, msg), ...(undo ? [h('button', { class: 'toast-undo', onclick: () => { hide(); Promise.resolve(undo()).catch(() => {}).finally(refreshSoon); } }, 'Undo')] : []));
   el.hidden = false;
+  el.showPopover();
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el.hidden = true; }, 4200);
+  toastTimer = setTimeout(hide, undo ? 8000 : 4200);
 }
 
 async function api(method, url, body, opts = {}) {
@@ -155,15 +164,26 @@ function md(source) {
 // ---------------------------------------------------------------- theme
 
 // The page follows this computer's light or dark setting until you choose one.
+// index.html sets the same two attributes before the first paint.
 const ICON_SUN = '<svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="3.6"/><path d="M10 1.8v2M10 16.2v2M1.8 10h2M16.2 10h2M4.2 4.2l1.4 1.4M14.4 14.4l1.4 1.4M4.2 15.8l1.4-1.4M14.4 5.6l1.4-1.4"/></svg>';
 const ICON_MOON = '<svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true"><path d="M16.5 12.2A7 7 0 0 1 7.8 3.5a7 7 0 1 0 8.7 8.7z"/></svg>';
-const themeChoice = () => { try { return localStorage.getItem('dash.theme') || ''; } catch { return ''; } };
-const themeNow = () => document.documentElement.dataset.theme || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
-function setTheme(choice) {
-  if (choice === 'light' || choice === 'dark') document.documentElement.dataset.theme = choice;
-  else delete document.documentElement.dataset.theme;
-  try { if (choice) localStorage.setItem('dash.theme', choice); else localStorage.removeItem('dash.theme'); } catch { /* private window */ }
+const SCHEMES = [['blue', 'Clean blue'], ['beige', 'Warm beige'], ['teal', 'Teal']];
+const stored = (key) => { try { return localStorage.getItem(key) || ''; } catch { return ''; } };
+const store = (key, v) => { try { if (v) localStorage.setItem(key, v); else localStorage.removeItem(key); } catch { /* private window */ } };
+const themeChoice = () => stored('dash.theme');
+const schemeChoice = () => (SCHEMES.some(([k]) => k === stored('dash.scheme')) ? stored('dash.scheme') : 'blue');
+const themeNow = () => document.documentElement.dataset.theme;
+// Shows a look without saving it, so Settings can preview one.
+function showLook(theme, scheme) {
+  const root = document.documentElement.dataset;
+  root.theme = theme === 'light' || theme === 'dark' ? theme : matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  root.scheme = scheme;
   paintTheme();
+}
+function setLook(theme, scheme) {
+  store('dash.theme', theme);
+  store('dash.scheme', scheme);
+  showLook(theme, scheme);
 }
 function paintTheme() {
   const b = $('#btn-theme');
@@ -181,12 +201,14 @@ const ui = {
   tag: localStorage.getItem('dash.tag') || '', // show only projects with this tag ('' = all)
   open: null,       // id of the task shown in the drawer
   task: null,       // full task (with activity log) for the drawer
+  query: '',        // what the search box says
   allDone: false,
   armDone: 0,       // until when "Mark all done" waits for its second click
   armRun: 0,        // the same for "Run all anyway"
   loaded: false,
   sel: new Map(),   // "T12/r1s3" -> { on, mode }: suggestions you ticked, and the mode chosen for each
   onState: null,    // lets an open dialog follow live updates
+  onLeave: null,    // what to do when the open dialog goes away
 };
 
 // Model levels, cheapest first: [level, name, model].
@@ -194,7 +216,7 @@ const TIERS = [['eco', 'Eco', 'haiku'], ['efficient', 'Efficient', 'sonnet'], ['
 const MODEL_NAME = { haiku: 'Haiku', sonnet: 'Sonnet', opus: 'Opus', fable: 'Fable' };
 // False while the page is newer than the running server (it was updated but
 // not restarted yet): the new features stay hidden until the restart.
-const PAGE_VERSION = 10;
+const PAGE_VERSION = 12;
 const serverHas = (n) => (S.meta.version || 1) >= n;
 // The name of the file manager on the computer the server runs on.
 const filesApp = () => ({ darwin: 'Finder', win32: 'File Explorer' })[S.meta.platform || 'darwin'] || 'the file manager';
@@ -204,7 +226,7 @@ const v2 = () => serverHas(2);
 const USAGE_MODES = [
   ['saver', 'Saver', 'Uses the least: one agent at a time, Auto picks the model for every task set to Default, nothing runs above Optimized (Opus), small models think less, a run stops at its spend limit, and the biggest tasks plan first and edit only after your OK.'],
   ['balanced', 'Balanced', 'Two agents at a time, and Auto picks the model for every task set to Default. Nothing else is held back.'],
-  ['full', 'Full power', 'Tasks set to Default use Claude Code\'s own model, and as many agents run at once as Settings allows.'],
+  ['full', 'Full power', 'Tasks set to Default use Claude Code\'s own model, and as many agents run at once as you allow.'],
 ];
 // The mode you picked, and the mode in force: the dashboard acts as Saver
 // while your 5-hour limit is nearly full, whatever you picked.
@@ -218,9 +240,11 @@ const defaultModel = () => S.settings.defaultModel || (usageMode() === 'full' ? 
 const canForce = (t) => /^(Paused|Waiting for room|Waiting for your Claude|Waiting for T\d|Waiting: T\d)/.test(t.waitReason || '');
 const REPEATS = [['', 'Never'], ['daily', 'Every day'], ['weekly', 'Every week']];
 const plansFirst = (t) => t.phase === 'plan';
+const isLocal = (t) => t.model === 'local'; // runs on Ollama: text only, never edits files
 
 function modelLabel(v) {
   if (v === 'auto') return 'Auto';
+  if (v === 'local') return 'Local · Ollama';
   const tier = TIERS.find((x) => x[2] === v);
   return tier ? `${tier[1]} · ${MODEL_NAME[v]}` : 'Default';
 }
@@ -230,6 +254,10 @@ function modelOptions(forSettings) {
   const first = forSettings ? (usageMode() === 'full' ? "Claude Code's own default" : 'Auto (set by the usage mode)') : def ? `Default (${modelLabel(def)})` : 'Default';
   return [['', first], v2() && ['auto', 'Auto (by task type)'], ...TIERS.map((x) => [x[2], modelLabel(x[2])])].filter(Boolean);
 }
+// For one task there is also Local. Settings and scans cannot use it.
+const taskModelOptions = () => [...modelOptions(), ...(serverHas(12) ? [['local', modelLabel('local')]] : [])];
+const LOCAL_HINT = 'Local: the model on your own computer gets only the title, the details and this one file, and writes a report. It cannot look around in the project or change anything. Files with passwords or keys (such as .env) are refused.';
+const fileInput = (value, onchange, disabled) => h('input', { type: 'text', value, disabled, onchange, spellcheck: false, placeholder: 'For example: docs/notes.md' });
 // The level a suggestion will really run at: never above the limit in Settings.
 function cappedTier(size) {
   const keys = TIERS.map((x) => x[0]);
@@ -237,7 +265,9 @@ function cappedTier(size) {
   return TIERS[Math.min(Math.max(0, keys.indexOf(size)), top < 0 ? TIERS.length - 1 : top)];
 }
 
-const MODES = [['plan', 'Plan only (no changes)'], ['edit', 'Edit files (no commits)']];
+const MODES = [['plan', 'Reads only (no changes)'], ['edit', 'Can edit files (no commits)']];
+const MODES_SHORT = [['plan', 'Reads only'], ['edit', 'Can edit files']];
+const modeName = (mode) => MODES_SHORT.find(([k]) => k === mode)[1];
 const PRIORITIES = [['low', 'Low'], ['normal', 'Normal'], ['high', 'High']];
 
 const projectOf = (t) => S.projects.find((p) => p.id === t.projectId);
@@ -399,7 +429,7 @@ function render() {
   const banner = $('#banner');
   if (!S.meta.claude) {
     banner.className = 'banner bad';
-    banner.textContent = 'The claude program was not found, so agents cannot start. Set its path in Settings.';
+    banner.textContent = `The claude program was not found, so agents cannot start. Set its path in Settings.${serverHas(12) ? ' Tasks set to Local still run.' : ''}`;
     banner.hidden = false;
   } else if (banner.dataset.offline) {
     // keep the "lost contact" message
@@ -412,10 +442,7 @@ function render() {
   }
   $('#btn-suggest').hidden = !v2() || !S.projects.length;
   $('#btn-plan').hidden = !serverHas(10) || !S.forecast || !S.forecast.projects.length;
-  $('#usage-refresh').hidden = !serverHas(3) || !S.usage;
-  const pick = $('#usage-mode');
-  pick.hidden = !serverHas(5);
-  if (document.activeElement !== pick) pick.value = chosenMode();
+  $('#btn-usage').hidden = !S.usage;
 
   renderUsageStrip();
   renderProjects();
@@ -423,20 +450,27 @@ function render() {
   if (ui.onState) ui.onState();
 }
 
+// The fuller of the two plan limits, since that is the one that stops agents
+// first. The Usage dialog shows both.
 function renderUsageStrip() {
   const el = $('#usage');
   const u = S.usage;
   if (!u) { el.hidden = true; return; }
   el.hidden = false;
-  const bits = [h('span', { class: 'u-item' }, h('span', { class: 'u-label' }, 'Today'), h('strong', null, money(u.totals.today)))];
-  for (const [key, label] of [['five_hour', '5-hour limit'], ['seven_day', 'Weekly limit']]) {
-    const st = limitState(u.limits && u.limits.windows[key]);
-    if (!st || st.reset) continue;
-    bits.push(h('span', { class: 'u-item' }, h('span', { class: 'u-label' }, label), meter(label, st), h('strong', null, `${st.pct}%`)));
-  }
-  if (u.hold) bits.push(h('span', { class: 'chip high' }, 'Queue paused'));
-  else if (steppedDown()) bits.push(h('span', { class: 'chip', title: steppedNote() }, 'Saver until reset'));
-  el.replaceChildren(...bits);
+  const limits = [['five_hour', '5-hour limit'], ['seven_day', 'Weekly limit']]
+    .map(([key, label]) => { const w = u.limits && u.limits.windows[key]; return { label, w, st: limitState(w) }; })
+    .filter((x) => x.st && !x.st.reset)
+    .sort((a, b) => b.st.pct - a.st.pct);
+  const top = limits[0];
+  const state = u.hold ? h('span', { class: 'chip high' }, 'Queue paused')
+    : steppedDown() ? h('span', { class: 'chip plan', title: steppedNote() }, 'Saver until reset') : null;
+  el.title = [...limits.map((x) => `${x.label}: ${x.st.pct}% used`), `Today: ${money(u.totals.today)}`, 'Click for details'].join('\n');
+  el.replaceChildren(...[
+    h('span', { class: 'u-line' },
+      h('span', null, top ? `${top.label}: ${top.st.pct}% used` : `Used today: ${money(u.totals.today)}`),
+      state || (top && h('span', { class: 'muted' }, `resets ${until(top.w.resetsAt)}`))),
+    top && meter(top.label, top.st),
+  ].filter(Boolean));
 }
 
 function renderProjects() {
@@ -471,7 +505,9 @@ function renderProjects() {
     const busy = mine.some((t) => t.status === 'running');
     const info = p.info || {};
     const urg = urgency(p);
+    const toReview = mine.filter((t) => t.status === 'review').length;
     const sub = [];
+    if (toReview) sub.push(h('span', { class: 'dirty' }, `${toReview} to review`));
     if (!info.exists) sub.push(h('span', { class: 'warn' }, 'Folder missing'));
     else {
       if (p.status !== 'active') sub.push(p.status === 'paused' ? 'Paused' : 'Shipped');
@@ -535,15 +571,15 @@ function renderProjects() {
     h('span', { class: 'proj-sub' }, sub.flatMap((x, i) => (i ? [' · ', x] : [x]))),
     tagsOf(p).length ? h('span', { class: 'proj-tags' }, tagsOf(p).map((x) => h('span', { class: 'chip' }, x))) : null));
   }
-  rows.push(h('button', { class: 'btn small add', onclick: () => linkDialog() }, '+ Link project'));
+  rows.push(h('button', { class: 'btn add', onclick: () => linkDialog() }, 'Add a project folder'));
   nav.replaceChildren(...rows);
 }
 
 const COLS = [
-  { key: 'todo', title: 'To do', match: (t) => t.status === 'todo' || t.status === 'queued', empty: 'Nothing waiting.' },
-  { key: 'running', title: 'In progress', match: (t) => t.status === 'running', empty: 'Nobody is working right now.' },
-  { key: 'review', title: 'Needs review', match: (t) => t.status === 'review', empty: 'Nothing to review.' },
-  { key: 'done', title: 'Done', match: (t) => t.status === 'done', empty: 'Finished tasks land here.' },
+  { key: 'todo', title: 'To do', help: 'Start these when you like', match: (t) => t.status === 'todo' || t.status === 'queued', empty: 'Nothing waiting.' },
+  { key: 'running', title: 'In progress', help: 'Being worked on now', match: (t) => t.status === 'running', empty: 'Nobody is working right now.' },
+  { key: 'review', title: 'Needs review', help: 'Finished, check the result', match: (t) => t.status === 'review', empty: 'Nothing to review.' },
+  { key: 'done', title: 'Done', help: 'Approved by you', match: (t) => t.status === 'done', empty: 'Finished tasks land here.' },
 ];
 const RANK = { high: 0, normal: 1, low: 2 };
 const SORT = {
@@ -553,7 +589,26 @@ const SORT = {
   done: (a, b) => (b.doneAt || b.updatedAt || 0) - (a.doneAt || a.updatedAt || 0),
 };
 
+const inView = (t) => (ui.filter === 'all' ? inTag(projectOf(t)) : t.projectId === ui.filter);
+// The search box looks in the number, title, details and project name.
+function matches(t) {
+  const q = ui.query.trim().toLowerCase();
+  if (!q) return true;
+  const p = projectOf(t);
+  return [t.id, t.title, t.description, p && p.name].some((x) => String(x || '').toLowerCase().includes(q));
+}
+
+// What is waiting for you, above the columns. The longest waiting comes first.
+function renderNeeds() {
+  const list = S.tasks.filter((t) => t.status === 'review' && inView(t)).sort((a, b) => (a.finishedAt || 0) - (b.finishedAt || 0));
+  $('#needs').hidden = !list.length;
+  if (!list.length) return;
+  $('#needs-title').textContent = `${plural(list.length, 'task')} ${list.length === 1 ? 'is' : 'are'} ready for you`;
+  $('#needs-next').onclick = () => openTask(list[0].id);
+}
+
 function renderBoard() {
+  renderNeeds();
   const board = $('#board');
   const project = S.projects.find((p) => p.id === ui.filter);
   $('#board-title').textContent = project ? project.name : ui.tag ? `Projects tagged ${ui.tag}` : 'All projects';
@@ -576,7 +631,7 @@ function renderBoard() {
     return;
   }
 
-  const tasks = S.tasks.filter((t) => (ui.filter === 'all' ? inTag(projectOf(t)) : t.projectId === ui.filter));
+  const tasks = S.tasks.filter((t) => inView(t) && matches(t));
   board.replaceChildren(...COLS.map((col) => {
     let list = tasks.filter(col.match).sort(SORT[col.key]);
     const total = list.length;
@@ -588,9 +643,10 @@ function renderBoard() {
     return h('section', { class: `col col-${col.key}` },
       h('div', { class: 'col-head' }, h('h3', null, col.title), h('span', { class: 'count' }, total),
         col.key === 'review' && markAllDone(list),
-        col.key === 'todo' && runAllAnyway(list)),
+        col.key === 'todo' && runAllAnyway(list),
+        h('p', { class: 'col-help' }, col.help)),
       h('div', { class: 'col-body' },
-        list.length ? list.map(card) : h('div', { class: 'empty' }, col.empty),
+        list.length ? list.map(card) : h('div', { class: 'empty' }, ui.query.trim() ? 'No matching tasks.' : col.empty),
         more));
   }));
 }
@@ -614,7 +670,9 @@ function markAllDone(list) {
       ui.armDone = 0;
       try {
         const r = await api('POST', '/api/tasks/mark-done', { ids });
-        toast(`Marked ${plural(r.done, 'task')} done.`);
+        toast(`Marked ${plural(r.done, 'task')} done.`, list.some(copyGoesWhenDone) ? null : async () => {
+          for (const id of ids) await api('PATCH', `/api/tasks/${id}`, { status: 'review' });
+        });
       } catch { /* the error is already shown */ }
       refresh().catch(() => {});
     },
@@ -662,7 +720,7 @@ function card(t) {
   let line = null;
   let actions = null;
   if (t.status === 'todo') {
-    actions = h('button', { class: 'btn small', onclick: stop(() => runTask(t.id)) }, 'Run agent');
+    actions = h('button', { class: 'btn small', onclick: stop(() => startTask(t)) }, 'Start');
   } else if (t.status === 'queued') {
     line = h('div', { class: 'card-line' }, h('span', { class: 'what', title: t.waitReason || '' }, t.waitReason || 'Queued'));
     actions = [
@@ -680,23 +738,20 @@ function card(t) {
     const found = t.kind === 'scan' && t.outcome === 'ok' && t.suggestions ? plural(t.suggestions.length, 'suggestion') : null;
     line = h('div', { class: `card-line ${t.outcome === 'failed' ? 'failed' : 'review'}` },
       h('span', { class: 'what' }, [found || label, ago(t.finishedAt), t.changes && t.changes.files ? plural(t.changes.files, 'file') + ' changed' : null].filter(Boolean).join(' · ')));
+    actions = h('button', { class: 'btn small review', onclick: stop(() => openTask(t.id)) }, t.kind === 'scan' ? 'See suggestions' : 'Review result');
   } else {
     line = h('div', { class: 'card-line ok' }, h('span', { class: 'what' }, `Done · ${ago(t.doneAt || t.updatedAt)}`));
   }
+  const may = t.kind === 'scan' ? 'Suggestions' : isLocal(t) ? 'Local, reads only' : plansFirst(t) ? 'Plans first' : modeName(t.mode);
   return h('article', {
     class: `card s-${t.status}${t.outcome ? ` o-${t.outcome}` : ''}`,
-    tabIndex: 0,
+    tabIndex: 0, title: t.id,
     onclick: () => openTask(t.id),
     onkeydown: (e) => { if (e.key === 'Enter' && e.target === e.currentTarget) openTask(t.id); },
   },
-  h('div', { class: 'card-top' },
-    h('span', { class: 'tid' }, t.id),
-    t.priority === 'high' && h('span', { class: 'chip high' }, 'High'),
-    t.kind === 'scan'
-      ? h('span', { class: 'chip right scan' }, 'Suggestions')
-      : h('span', { class: `chip right ${plansFirst(t) ? 'plan' : t.mode}` }, plansFirst(t) ? 'Plan first' : t.mode === 'edit' ? 'Edit files' : 'Plan only')),
   h('h3', null, t.title),
-  h('div', { class: 'card-meta' }, [ui.filter === 'all' && p ? p.name : null, whoText(t)].filter(Boolean).join(' · ')),
+  h('div', { class: 'card-meta' }, [ui.filter === 'all' && p ? p.name : null, may, whoText(t)].filter(Boolean).join(' · ')),
+  t.priority === 'high' && h('div', { class: 'card-high' }, 'High priority'),
   line,
   actions && h('div', { class: 'card-actions' }, actions));
 }
@@ -712,6 +767,31 @@ async function act(id, action, body) {
   refreshSoon();
 }
 const runTask = (id, body) => act(id, 'run', body);
+// Starts a To do task, and lets you take that back: the agent is stopped and
+// the task returns to To do. Files it already changed stay changed.
+async function startTask(t) {
+  await runTask(t.id);
+  toast('Started.', async () => {
+    // It may have finished already; then there is nothing left to stop.
+    await api('POST', `/api/tasks/${t.id}/stop`, null, { quiet: true }).catch(() => {});
+    // A running agent takes a moment to end; until then the task cannot move.
+    for (let n = 0; n < 20; n++) {
+      const now = await api('GET', `/api/tasks/${t.id}`);
+      if (now.status === 'review') await patchTask(t.id, { status: 'todo' });
+      if (now.status === 'review' || now.status === 'todo') return;
+      await new Promise((r) => setTimeout(r, 300));
+    }
+    toast('The agent is still stopping. Move the task back from its details.');
+  });
+}
+// The server removes a task's separate copy once it is done, so that cannot be undone.
+const copyGoesWhenDone = (t) => Boolean(t.work && (t.work.applied || t.work.pr));
+async function markDone(t) {
+  const back = t.status === 'todo' ? 'todo' : 'review';
+  await patchTask(t.id, { status: 'done' });
+  if (ui.open === t.id) closeDrawer();
+  toast('Marked done.', copyGoesWhenDone(t) ? null : () => patchTask(t.id, { status: back }));
+}
 // Hands a task to the Claude panel in VS Code: the same conversation
 // ("continue"), or a new one with the task ready to send ("start").
 async function openInVSCode(id, how, button) {
@@ -738,7 +818,7 @@ async function openTask(id) {
   ui.open = id;
   ui.task = null;
   if (location.hash !== `#${id}`) history.replaceState(null, '', `#${id}`);
-  for (const sel of ['#d-head', '#d-fields', '#d-actions', '#d-follow', '#d-report', '#d-changes', '#d-convos', '#d-log', '#d-foot']) {
+  for (const sel of ['#d-head', '#d-title', '#d-fields', '#d-actions', '#d-follow', '#d-report', '#d-changes', '#d-convos', '#d-log', '#d-foot']) {
     const el = $(sel);
     el.replaceChildren();
     delete el.dataset.key;
@@ -818,24 +898,37 @@ function renderDrawer() {
     h('button', { class: 'btn small ghost', onclick: closeDrawer, 'aria-label': 'Close' }, 'Close'),
   ]);
 
+  // A finished task shows its result first; any other shows what it should do.
+  const review = t.status === 'review';
+  const order = review
+    ? ['title', 'report', 'changes', 'actions', 'follow', 'fields', 'convos', 'log', 'foot']
+    : ['title', 'fields', 'actions', 'follow', 'report', 'changes', 'convos', 'log', 'foot'];
+  const scroll = $('#drawer .d-scroll');
+  if (scroll.dataset.order !== order.join()) {
+    scroll.dataset.order = order.join();
+    scroll.append(...order.map((x) => $(`#d-${x}`)));
+  }
+  part('#d-title', t.title, () => h('input', { type: 'text', class: 'd-title', value: t.title, 'aria-label': 'Title', onchange: (e) => patchTask(id, { title: e.target.value }) }));
+
   const scan = t.kind === 'scan';
   const usesAuto = (t.model || defaultModel()) === 'auto';
-  part('#d-fields', [t.title, t.description, t.projectId, t.mode, t.model, t.priority, t.budget, S.settings.taskBudget, defaultModel(), usageMode(), S.meta.version, t.auto && t.auto.at, t.phase, t.status, t.after, t.repeat, t.copy, JSON.stringify(t.work || 0), S.tasks.length, lock, S.projects.map((p) => p.id + p.name).join()].join('\u0001'), () =>
-    h('div', { class: 'stack' },
-      h('input', { type: 'text', class: 'd-title', value: t.title, 'aria-label': 'Title', onchange: (e) => patchTask(id, { title: e.target.value }) }),
+  part('#d-fields', [t.description, t.projectId, t.mode, t.model, t.file, t.priority, t.budget, S.settings.taskBudget, defaultModel(), usageMode(), S.meta.version, t.auto && t.auto.at, t.phase, t.status, t.after, t.repeat, t.copy, JSON.stringify(t.work || 0), S.tasks.length, lock, S.projects.map((p) => p.id + p.name).join()].join('\u0001'), () => {
+    const fields = h('div', { class: 'stack' },
       scan
         ? field('Anything to focus on (optional)', h('textarea', { rows: 2, value: t.description, placeholder: 'For example: what blocks the Play Store release.', onchange: (e) => patchTask(id, { description: e.target.value }) }))
         : field('What should be done', h('textarea', { rows: 6, value: t.description, placeholder: 'Describe the task the way you would brief a developer: what to change, where, and how to tell it worked.', onchange: (e) => patchTask(id, { description: e.target.value }) })),
       h('div', { class: 'row' },
         !scan && field('Project', select(S.projects.map((p) => [p.id, p.name]), t.projectId, (v) => patchTask(id, { projectId: v }), lock)),
-        !scan && field('Agent may', select(MODES, t.mode, (v) => patchTask(id, { mode: v }), lock)),
-        field('Model', select(modelOptions(), t.model, (v) => patchTask(id, { model: v }), lock)),
+        !scan && field('Agent may', select(MODES, t.mode, (v) => patchTask(id, { mode: v }), lock || isLocal(t))),
+        field('Model', select(scan ? modelOptions() : taskModelOptions(), t.model, (v) => patchTask(id, v === 'local' ? { model: v, mode: 'plan' } : { model: v }), lock)),
         field('Priority', select(PRIORITIES, t.priority, (v) => patchTask(id, { priority: v }))),
-        field('Spend limit for one run ($)', budgetInput(t.budget, (v) => patchTask(id, { budget: v }), lock)),
+        !isLocal(t) && field('Spend limit for one run ($)', budgetInput(t.budget, (v) => patchTask(id, { budget: v }), lock)),
         serverHas(7) && !scan && field('Run after', select(
           [['', 'Nothing: run when started'], ...S.tasks.filter((x) => x.id !== id && !x.kind && (x.status !== 'done' || x.id === t.after)).map((x) => [x.id, `${x.id} · ${x.title.slice(0, 40)}`])],
           t.after || '', (v) => patchTask(id, { after: v }))),
         serverHas(7) && field('Repeat', select(REPEATS, t.repeat || '', (v) => patchTask(id, { repeat: v })))),
+      isLocal(t) && field('Text file to read (optional)', fileInput(t.file || '', (e) => patchTask(id, { file: e.target.value.trim() }).catch(() => { e.target.value = t.file || ''; }), lock)),
+      isLocal(t) && h('p', { class: 'hint' }, LOCAL_HINT),
       serverHas(7) && !scan && t.mode === 'edit' && h('label', { class: 'cp-link' },
         h('input', { type: 'checkbox', checked: Boolean(t.copy), disabled: lock || Boolean(t.work), onchange: (e) => patchTask(id, { copy: e.target.checked }) }),
         'Work in a separate copy of the project, so other agents can edit it at the same time'),
@@ -852,11 +945,13 @@ function renderDrawer() {
         : 'Auto: when the agent starts, a quick check of the task type picks the model (Eco, Efficient, Optimized or Max).'),
       plansFirst(t) && h('p', { class: 'hint' }, t.status === 'review'
         ? 'Usage saver: this is a big task, so the agent only planned. Read the plan, then press "Carry out this plan" to let it edit files.'
-        : 'Usage saver: this is a big task, so the agent plans first and edits files only after your OK.')));
+        : 'Usage saver: this is a big task, so the agent plans first and edits files only after your OK.'));
+    return review ? h('details', { class: 'fold' }, h('summary', null, 'Task details and options'), fields) : fields;
+  });
 
   // A task with a saved conversation can be continued in VS Code; one without can be started there.
   const hasConvo = (t.conversationInfo || []).some((c) => !c.missing);
-  part('#d-actions', [t.status, t.outcome, t.mode, t.phase, Boolean(t.sessionId), isAgent(t), canForce(t), hasConvo, Boolean(t.ide), S.meta.version, JSON.stringify(t.work || 0)].join('|'), () => {
+  part('#d-actions', [t.status, t.outcome, t.mode, t.model, t.phase, Boolean(t.sessionId), isAgent(t), canForce(t), hasConvo, Boolean(t.ide), S.meta.version, JSON.stringify(t.work || 0)].join('|'), () => {
     const b = [];
     const btn = (label, fn, cls = '') => h('button', { class: `btn ${cls}`, onclick: fn }, label);
     const vscode = (label) => {
@@ -868,18 +963,18 @@ function renderDrawer() {
       return el;
     };
     if (t.status === 'todo') {
-      b.push(btn('Run agent', () => runTask(id), 'primary'), vscode(), btn('Mark done', () => patchTask(id, { status: 'done' })));
+      b.push(btn('Start', () => startTask(t), 'primary'), vscode(), btn('Mark done', () => markDone(t)));
     } else if (t.status === 'queued') {
       b.push(btn('Cancel', () => act(id, 'stop')));
       if (canForce(t)) b.push(btn('Run anyway', () => runTask(id, { force: true })));
     } else if (t.status === 'running') {
       if (isAgent(t)) b.push(btn('Stop agent', () => act(id, 'stop'), 'danger'));
-      else if (t.ide) b.push(btn('Finished in VS Code', () => patchTask(id, { status: 'review' }), 'primary'), hasConvo && vscode('Open it in VS Code again'), btn('Mark done', () => patchTask(id, { status: 'done' })), btn('Take it back (To do)', () => patchTask(id, { status: 'todo' })));
-      else b.push(btn('Mark done', () => patchTask(id, { status: 'done' })), btn('Take it back (To do)', () => patchTask(id, { status: 'todo' })));
+      else if (t.ide) b.push(btn('Finished in VS Code', () => patchTask(id, { status: 'review' }), 'primary'), hasConvo && vscode('Open it in VS Code again'), btn('Mark done', () => markDone(t)), btn('Take it back (To do)', () => patchTask(id, { status: 'todo' })));
+      else b.push(btn('Mark done', () => markDone(t)), btn('Take it back (To do)', () => patchTask(id, { status: 'todo' })));
     } else if (t.status === 'review') {
-      const planned = (t.mode === 'plan' || plansFirst(t)) && t.outcome === 'ok' && t.sessionId && !scan;
+      const planned = (t.mode === 'plan' || plansFirst(t)) && t.outcome === 'ok' && t.sessionId && !scan && !isLocal(t);
       // A task that planned first is waiting for your OK, so that is the main button.
-      b.push(btn('Mark done', () => patchTask(id, { status: 'done' }), planned && plansFirst(t) ? '' : 'primary'));
+      b.push(btn(t.outcome === 'ok' && !(planned && plansFirst(t)) ? 'Looks good, mark done' : 'Mark done', () => markDone(t), planned && plansFirst(t) ? '' : 'good'));
       if (planned) {
         b.push(btn('Carry out this plan', () => runTask(id, { mode: 'edit', message: 'I have read your plan. Go ahead and carry it out now. You may edit files. Do not commit.' }), plansFirst(t) ? 'primary' : ''));
       }
@@ -913,16 +1008,16 @@ function renderDrawer() {
     return b;
   });
 
-  const canFollow = t.status === 'review' && Boolean(t.sessionId);
-  part('#d-follow', [canFollow, t.mode, t.phase].join('|'), () => {
+  const canFollow = t.status === 'review' && Boolean(isLocal(t) ? t.report : t.sessionId);
+  part('#d-follow', [canFollow, t.mode, t.phase, isLocal(t)].join('|'), () => {
     if (!canFollow) return null;
-    const box = h('textarea', { rows: 3, placeholder: 'Ask the same agent for a change or a fix. It remembers what it did.', 'aria-label': 'Follow-up for the agent' });
+    const box = h('textarea', { rows: 3, placeholder: isLocal(t) ? 'Ask for a change to the answer. The local model gets the task, the file and its last answer again.' : 'Ask the same agent for a change or a fix. It remembers what it did.', 'aria-label': 'Follow-up for the agent' });
     return h('div', { class: 'follow' },
-      h('div', { class: 'sect-title' }, 'Send a follow-up'),
+      h('div', { class: 'sect-title' }, 'Or ask for changes'),
       box,
       h('div', { class: 'btns' },
-        h('button', { class: 'btn', onclick: () => { const v = box.value.trim(); if (!v) return toast('Write the follow-up first.'); box.blur(); runTask(id, { message: v }); } }, 'Send to agent'),
-        h('span', { class: 'hint' }, t.mode === 'edit' && !plansFirst(t) ? 'The agent may edit files.' : 'Plan only: the agent will not change files.')));
+        h('button', { class: 'btn', onclick: () => { const v = box.value.trim(); if (!v) return toast('Write the follow-up first.'); box.blur(); runTask(id, { message: v }); } }, 'Send back to the agent'),
+        h('span', { class: 'hint' }, isLocal(t) ? 'Runs on your own computer.' : t.mode === 'edit' && !plansFirst(t) ? 'The agent may edit files.' : 'Reads only: the agent will not change files.')));
   });
 
   if (scan && Array.isArray(t.suggestions)) {
@@ -940,8 +1035,8 @@ function renderDrawer() {
       ];
     });
   } else {
-    part('#d-report', [t.report, t.outcome, t.phase].join('\u0001'), () => t.report && [
-      h('div', { class: 'sect-title' }, scan ? 'Report' : t.mode === 'plan' || plansFirst(t) ? 'Plan and findings' : 'Report'),
+    part('#d-report', [t.report, t.outcome, t.phase, t.model].join('\u0001'), () => t.report && [
+      h('div', { class: 'sect-title' }, scan || isLocal(t) ? 'Report' : t.mode === 'plan' || plansFirst(t) ? 'Plan and findings' : 'Report'),
       h('div', { class: `report${t.outcome === 'failed' ? ' failed' : ''}` }, md(t.report)),
     ]);
   }
@@ -1000,9 +1095,16 @@ function renderDrawer() {
 
 // ---------------------------------------------------------------- dialogs
 
+// Runs what a dialog asked for when it goes away (closed, cancelled or replaced).
+function leaveDialog() {
+  const fn = ui.onLeave;
+  ui.onLeave = null;
+  if (fn) fn();
+}
 function showDialog(title, body, foot) {
   const dlg = $('#dlg');
   ui.onState = null; // the dialog being replaced no longer follows updates
+  leaveDialog();
   dlg.replaceChildren(
     h('div', { class: 'dlg-head' }, title),
     h('div', { class: 'dlg-body stack' }, body),
@@ -1014,7 +1116,6 @@ function showDialog(title, body, foot) {
 const closeDialog = () => $('#dlg').close();
 const cancelBtn = () => h('button', { class: 'btn ghost', onclick: closeDialog }, 'Cancel');
 
-const MODES_SHORT = [['plan', 'Plan only'], ['edit', 'Edit files']];
 const HEAVY = ['Android', 'Gradle', 'Flutter'];
 
 // ---------------------------------------------------------------- AI suggestions
@@ -1047,7 +1148,7 @@ function suggestionRow(t, s, onchange) {
   const taskId = addedAs(s);
   const set = (patch) => { Object.assign(st, patch); ui.sel.set(key, st); onchange(); };
   const modeBtn = h('button', { class: 'chip mode', title: 'What the agent may do for this task. Click to switch.', onclick: () => { set({ mode: st.mode === 'edit' ? 'plan' : 'edit' }); paint(); } });
-  const paint = () => { modeBtn.className = `chip mode ${st.mode}`; modeBtn.textContent = st.mode === 'edit' ? 'Edit files' : 'Plan only'; };
+  const paint = () => { modeBtn.className = `chip mode ${st.mode}`; modeBtn.textContent = modeName(st.mode); };
   paint();
   return h('li', { class: `sug${taskId ? ' is-added' : ''}` },
     h('div', { class: 'sug-top' },
@@ -1293,13 +1394,38 @@ function agentLimit(onchange) {
     let need = reserve;
     for (let k = 0; k < n; k++) need += weights[k] || 0.5;
     const heavyN = weights.slice(0, n).filter((w) => w === 3).length;
-    const base = `This computer has ${sys.memGb} GB of memory and ${sys.cores} cores. An agent building an Android app needs about 3 GB; a web or plan-only agent about 1 GB or less. Comfortable here: up to ${heavyMax} with Android builds, up to ${lightMax} for light work.`;
+    const base = `This computer has ${sys.memGb} GB of memory and ${sys.cores} cores. An agent building an Android app needs about 3 GB; a web or reads-only agent about 1 GB or less. Comfortable here: up to ${heavyMax} with Android builds, up to ${lightMax} for light work.`;
     const worst = `${n} at once on your heaviest projects${heavyN ? ` (${heavyN} Android)` : ''} could need about ${Math.round(need)} GB with your other apps.`;
     note.className = `hint${need > sys.memGb ? ' warn-text' : ''}`;
     note.textContent = `${base} ${worst} ${need > sys.memGb ? 'That is more than this computer has, so expect slow or failed builds. It is your call.' : 'That should fit.'}`;
   }
   verdict();
   return { pick, note, get value() { return Number(pick.value); } };
+}
+
+// Two big choices in place of a list. Works like a select: value, disabled.
+function modeCards(value) {
+  const cards = [
+    ['plan', 'Read and plan', 'Looks at the project and reports back. Changes nothing.'],
+    ['edit', 'Make the changes', 'Edits files and runs tests. Never commits.'],
+  ].map(([key, label, about]) => {
+    const input = h('input', { type: 'radio', name: 'task-mode', value: key, checked: key === value });
+    return { key, input, el: h('label', { class: 'choice' }, input, h('strong', null, label), h('span', { class: 'hint' }, about)) };
+  });
+  return {
+    el: h('div', { class: 'choices', role: 'radiogroup', 'aria-label': 'What may the agent do?' }, cards.map((x) => x.el)),
+    get value() { return cards.find((x) => x.input.checked).key; },
+    set value(v) { for (const x of cards) x.input.checked = x.key === v; },
+    set disabled(v) { for (const x of cards) x.input.disabled = v; },
+  };
+}
+// A title from the first line of what you wrote, cut between words.
+function shortTitle(said) {
+  const line = firstLine(said).trim();
+  if (line.length <= 80) return line;
+  const start = line.slice(0, 79);
+  const space = start.lastIndexOf(' ');
+  return `${start.slice(0, space > 40 ? space : 79)}…`;
 }
 
 function newTaskDialog() {
@@ -1311,9 +1437,9 @@ function newTaskDialog() {
   const start = !projects.length ? NEW : projects.some((p) => p.id === ui.filter) ? ui.filter : projects[0].id;
   const panel = convoPanel({ linkable: true });
   const project = select([...sortedProjects().map((p) => [p.id, p.name]), canMake && [NEW, '+ New empty project…']].filter(Boolean), start, (v) => pickProject(v));
-  const title = h('input', { type: 'text', placeholder: 'Short name for the task' });
-  const desc = h('textarea', { rows: 5, placeholder: 'What to change, where, and how to tell it worked.' });
-  const mode = select(MODES_SHORT, 'plan', () => {});
+  const title = h('input', { type: 'text', placeholder: 'Empty: the first line of what you wrote' });
+  const desc = h('textarea', { rows: 4, placeholder: 'For example: the settings screen crashes when I rotate the phone. Find out why and fix it.' });
+  const mode = modeCards('plan');
   // A project that does not exist yet: the dashboard makes an empty folder for it.
   const newName = h('input', { type: 'text', placeholder: 'For example: Invoice Maker', spellcheck: false });
   const newParent = h('input', { type: 'text', value: S.meta.suggestRoot || S.meta.home || '', spellcheck: false });
@@ -1326,16 +1452,25 @@ function newTaskDialog() {
   const newBox = h('div', { class: 'new-project stack tight', hidden: true },
     h('div', { class: 'row two' }, field('Name of the new project', newName), field('Make its folder inside', h('div', { class: 'path-row' }, newParent, browse))),
     h('label', { class: 'cp-link' }, newGit, 'Start a git repository in it, so the board can show what each task changed'),
-    h('p', { class: 'hint' }, 'This makes one empty folder with that name. Choose "Edit files" below if the agent should build something in it.'));
+    h('p', { class: 'hint' }, 'This makes one empty folder with that name. Choose "Make the changes" below if the agent should build something in it.'));
   function pickProject(v) {
     newBox.hidden = v !== NEW;
-    if (v === NEW) { mode.value = 'edit'; newName.focus(); } else panel.show(v);
+    if (v === NEW) { if (model.value !== 'local') mode.value = 'edit'; newName.focus(); } else if (more.open) panel.show(v);
   }
-  const model = select(modelOptions(), '', () => {});
+  const model = select(taskModelOptions(), '', (v) => {
+    const local = v === 'local';
+    localBox.hidden = !local;
+    if (local) mode.value = 'plan';
+    mode.disabled = budget.disabled = local;
+  });
+  const file = fileInput('');
+  const localBox = h('div', { class: 'stack tight', hidden: true }, field('Text file to read (optional, inside the project folder)', file), h('p', { class: 'hint' }, LOCAL_HINT));
   const priority = select(PRIORITIES, 'normal', () => {});
   const budget = budgetInput(0, () => {});
   const create = async (run) => {
-    if (!title.value.trim()) { title.focus(); return toast('Give the task a title.'); }
+    const said = desc.value.trim();
+    const name = title.value.trim() || shortTitle(said);
+    if (!name) { desc.focus(); return toast('Write what needs doing first.'); }
     const fresh = project.value === NEW;
     if (fresh) {
       if (!newName.value.trim()) { newName.focus(); return toast('Give the new project a name.'); }
@@ -1345,31 +1480,36 @@ function newTaskDialog() {
       project.value = p.id;
       newBox.hidden = true;
     }
-    const t = await api('POST', '/api/tasks', { projectId: project.value, title: title.value, description: desc.value, mode: mode.value, model: model.value, priority: priority.value, budget: Number(budget.value) || 0, copy: copy.checked && mode.value === 'edit', run });
+    const t = await api('POST', '/api/tasks', { projectId: project.value, title: name, description: said === name ? '' : said, mode: mode.value, model: model.value, priority: priority.value, budget: Number(budget.value) || 0, copy: copy.checked && mode.value === 'edit', ...(model.value === 'local' ? { file: file.value.trim() } : {}), run });
     for (const sessionId of panel.linked) await api('POST', `/api/tasks/${t.id}/link`, { sessionId }).catch(() => {});
     closeDialog();
     if (fresh) { toast(`Made the project "${newName.value.trim()}" and added the task.`); setFilter(t.projectId, true); await refresh(true).catch(() => {}); return; }
     refreshSoon();
+    toast(run ? 'Task added and started.' : 'Task saved to To do.');
   };
+  const more = h('details', { class: 'fold', ontoggle: () => { if (more.open && project.value !== NEW) panel.show(project.value); } },
+    h('summary', null, 'More options: model, priority, spending limit'),
+    h('div', { class: 'stack' },
+      field('Short title', title),
+      h('div', { class: 'row' }, field('Model', model), field('Priority', priority), field('Spending limit ($)', budget)),
+      localBox,
+      serverHas(7) && h('label', { class: 'cp-link' }, copy, 'Work in a separate copy of the project (for "Make the changes"), so other agents can edit it at the same time'),
+      panel.el));
   showDialog('New task', [
-    h('div', { class: 'split' },
-      h('div', { class: 'stack tight' },
-        h('div', { class: 'row two' }, field('Project', project), field('Title', title)),
-        newBox,
-        field('What should be done', desc),
-        h('div', { class: 'row four' }, field('Agent may', mode), field('Model', model), field('Priority', priority), field('Limit ($)', budget)),
-        serverHas(7) && h('label', { class: 'cp-link' }, copy, 'Work in a separate copy of the project (for Edit files), so other agents can edit it at the same time'),
-        h('p', { class: 'hint' }, 'Plan only changes nothing. Edit files does the work but never commits.')),
-      panel.el),
+    field('What needs doing?', desc),
+    field('Project', project),
+    newBox,
+    h('div', null, h('div', { class: 'field-name' }, 'What may the agent do?'), mode.el),
+    more,
   ], [
     h('button', { class: 'link', onclick: () => bulkDialog() }, 'Several tasks →'),
     h('span', { class: 'spacer' }),
     cancelBtn(),
-    h('button', { class: 'btn', onclick: () => create(false).catch(() => {}) }, 'Add to board'),
-    h('button', { class: 'btn primary', onclick: () => create(true).catch(() => {}) }, 'Add and run agent'),
+    h('button', { class: 'btn', onclick: () => create(false).catch(() => {}) }, 'Save for later'),
+    h('button', { class: 'btn primary', onclick: () => create(true).catch(() => {}) }, 'Start now'),
   ]);
-  $('#dlg').style.width = 'min(920px, calc(100vw - 32px))';
-  if (start === NEW) pickProject(NEW); else { panel.show(start); title.focus(); }
+  $('#dlg').style.width = 'min(640px, calc(100vw - 32px))';
+  if (start === NEW) pickProject(NEW); else desc.focus();
 }
 
 // Reads the "several tasks" box: one task per line, projects tagged with
@@ -1428,7 +1568,11 @@ function bulkDialog() {
   const fallback = select([['', 'Nothing (tag needed)'], ...projects.map((p) => [p.id, p.name])],
     S.projects.some((p) => p.id === ui.filter) ? ui.filter : '', () => update());
   const mode = select(MODES_SHORT, 'plan', () => update());
-  const model = select(modelOptions(), '', () => {});
+  const model = select(taskModelOptions(), '', (v) => {
+    mode.disabled = v === 'local';
+    if (v === 'local') mode.value = 'plan';
+    update();
+  });
   const priority = select(PRIORITIES, 'normal', () => {});
   const preview = h('div', { class: 'bulk-preview' });
   // Each task can have its own mode: "!edit" or "!plan" on its line. Clicking
@@ -1457,7 +1601,7 @@ function bulkDialog() {
   let parsed = [];
   let total = 0;
 
-  const problem = (t) => (!t.title ? 'Write what should be done' : t.unknown[0] || (!t.projectIds.length ? 'Tag a project with @Name' : null));
+  const problem = (t) => (!t.title ? 'Write what should be done' : t.unknown[0] || (!t.projectIds.length ? 'Tag a project with @Name' : model.value === 'local' && t.mode === 'edit' ? 'Local tasks cannot edit files: remove !edit' : null));
   function update() {
     parsed = parseBulk(box.value, fallback.value);
     const bad = parsed.some(problem);
@@ -1471,7 +1615,7 @@ function bulkDialog() {
           ? h('span', { class: 'bulk-err' }, problem(t))
           : [
             t.projectIds.map((pid) => h('span', { class: 'chip' }, S.projects.find((p) => p.id === pid).name)),
-            h('button', { class: `chip mode ${modeOf(t)}`, title: 'What the agent may do for this task. Click to switch.', onclick: () => switchMode(t) }, modeOf(t) === 'edit' ? 'Edit files' : 'Plan only'),
+            h('button', { class: `chip mode ${modeOf(t)}`, title: 'What the agent may do for this task. Click to switch.', onclick: () => switchMode(t) }, modeName(modeOf(t))),
           ]))),
     ] : []));
     addBtn.textContent = total && !bad ? `Add ${total} to board` : 'Add to board';
@@ -1674,35 +1818,113 @@ function projectDialog(pid) {
   ]);
 }
 
-function settingsDialog() {
+// `section` is the one to open first.
+function settingsDialog(section = 'General') {
   const limit = agentLimit();
   const max = limit.pick;
   const model = select(modelOptions(true), S.settings.defaultModel || '', () => {});
   const autoMax = select(TIERS.map((x) => [x[0], modelLabel(x[2])]), S.settings.autoMax || 'max', () => {});
+  const localBox = h('input', { type: 'checkbox', checked: Boolean(S.settings.localSizing) });
+  const localModel = h('input', { type: 'text', value: S.settings.localModel || '', placeholder: 'qwen2.5-coder:14b', spellcheck: false });
+  const localSays = h('p', { class: 'hint', role: 'status' }, 'The first test can take up to a minute while the model loads.');
+  const localTest = h('button', { class: 'btn small', type: 'button', onclick: async () => {
+    localTest.disabled = true;
+    localSays.textContent = 'Asking the local model…';
+    try {
+      const r = await api('POST', '/api/local-check', { model: localModel.value }, { quiet: true });
+      localSays.textContent = `It works: answered in ${(r.ms / 1000).toFixed(1)} seconds.`;
+    } catch (e) {
+      localSays.textContent = `It did not work: ${e.message}`;
+    }
+    localTest.disabled = false;
+  } }, 'Test local model');
   const bin = h('input', { type: 'text', value: S.settings.claudePath || '', placeholder: S.meta.claude || 'Not found: paste the full path', spellcheck: false });
-  const theme = select([['', 'Same as this computer'], ['light', 'Light'], ['dark', 'Dark']], themeChoice(), (v) => setTheme(v));
+  const theme = select([['', 'Same as this computer'], ['light', 'Light'], ['dark', 'Dark']], themeChoice(), () => look());
+  const scheme = select(SCHEMES, schemeChoice(), () => look());
+  const look = () => showLook(theme.value, scheme.value);
+  const number = (value, placeholder, extra) => h('input', { type: 'number', min: 0, step: 1, value: value > 0 ? String(value) : '', placeholder, ...extra });
+  const daily = number(S.settings.dailyBudget, 'No limit');
+  const perRun = number(S.settings.taskBudget, usageMode() === 'saver' && S.usage ? `Saver: ${money(S.usage.saverBudget)}` : 'No limit', { step: 0.5 });
+  const hold = number(S.settings.holdPercent, 'Never', { max: 100, step: 5 });
+  const saverAt = number(S.usage ? S.usage.autoSaver : S.settings.autoSaver, 'Never', { max: 100, step: 5 });
+  let mode = chosenMode();
+  const modes = h('div', { class: 'modes' }, USAGE_MODES.map(([key, label, about]) => h('label', { class: 'mode-row' },
+    h('input', { type: 'radio', name: 'usage-mode', checked: mode === key, onchange: () => { mode = key; } }),
+    h('strong', null, label),
+    h('span', { class: 'hint' }, about))));
   const notifyBox = h('input', { type: 'checkbox', checked: S.settings.notify !== false });
   const ntfy = h('input', { type: 'text', value: S.settings.ntfyTopic || '', placeholder: 'Empty: no phone notifications', spellcheck: false });
+  const hint = (...words) => h('p', { class: 'hint' }, words);
+  const sections = {
+    General: [
+      field('Colour scheme', scheme),
+      field('Light or dark', theme),
+      hint('The colours change as you choose. Save keeps them, Cancel puts the old ones back.'),
+      serverHas(7) && h('label', { class: 'cp-link' }, notifyBox, 'Show a desktop notification when a task finishes, needs your OK, or the limit runs out'),
+      serverHas(7) && field('Phone notifications: your topic name on ntfy.sh', ntfy),
+      serverHas(7) && hint('Install the free ntfy app, subscribe to a topic name only you know, and type it here. The task id, project name and title are then sent to ntfy.sh, an outside service.'),
+    ],
+    Agents: [
+      serverHas(5) && h('div', null, h('div', { class: 'field-name' }, 'Usage mode'), modes),
+      steppedDown() && hint(h('strong', null, steppedNote())),
+      serverHas(5) && hint('Applies to agents that start from now on. In Saver and Balanced, a new agent also waits until it fits in what is left of your 5-hour limit.'),
+      field('Agents running at the same time', max),
+      limit.note,
+      hint('Extra tasks wait in the queue. Two agents never edit the same project at once, so there is no gain in going above your number of projects.'),
+      h('div', { class: 'row' }, field('Model for tasks set to "Default"', model), v2() && field('Strongest model Auto may pick', autoMax)),
+      v2() && hint('Auto asks the cheapest model what kind of task it is, then picks: Eco (Haiku) for chores, Efficient (Sonnet) for small changes, Optimized (Opus) for features, bugs and plans, and Max (Fable) for the hardest problems.'),
+    ],
+    'Spending limits': [
+      hint('Leave a box empty for no limit. Dollar amounts are what the runs would cost at API prices. On a Claude subscription you are not billed these amounts; there the plan limits are what matter.'),
+      field('Daily spend limit ($)', daily),
+      hint('Waiting tasks stay in the queue until tomorrow. Running agents finish.'),
+      field('Spend limit for one agent run ($)', perRun),
+      hint('A run that reaches it stops and lands in Needs review.'),
+      field('Pause new agents when a plan limit is this full (%)', hold),
+      hint('They start again by themselves after the reset.'),
+      serverHas(8) && field('Switch to Saver by itself when the 5-hour limit is this full (%)', saverAt),
+      serverHas(8) && hint('Your own mode comes back when the limit resets.'),
+    ],
+    Advanced: [
+      hint('Most people never need to change these.'),
+      serverHas(11) && h('label', { class: 'cp-link' }, localBox, 'Let a local model (Ollama) do the size check for Auto, in place of Haiku'),
+      serverHas(11) && field('Local model', localModel),
+      serverHas(11) && h('div', null, localTest, localSays),
+      serverHas(11) && hint(`Only the check runs on your computer. The task itself still runs on Claude. If Ollama does not answer, Haiku is asked as usual.${serverHas(12) ? ' Tasks you set to Local also use this local model, and run on it completely.' : ''}`),
+      field('Path to the claude program (leave empty to find it automatically)', bin),
+      hint(S.meta.claude ? `Using now: ${S.meta.claude}` : 'The claude program was not found.'),
+    ],
+  };
+  // All sections stay in the page, so what you typed in one is kept while you look at another.
+  const panes = Object.entries(sections).map(([name, body]) => ({
+    name,
+    el: h('div', { class: 'stack' }, body),
+    tab: h('button', { class: 'set-tab', type: 'button', onclick: () => open(name) }, name),
+  }));
+  function open(name) {
+    for (const p of panes) {
+      p.el.hidden = p.name !== name;
+      p.tab.setAttribute('aria-pressed', String(p.name === name));
+    }
+  }
+  open(section);
   showDialog('Settings', [
-    field('Theme', theme),
-    serverHas(7) && h('label', { class: 'cp-link' }, notifyBox, 'Show a desktop notification when a task finishes, needs your OK, or the limit runs out'),
-    serverHas(7) && field('Phone notifications: your topic name on ntfy.sh', ntfy),
-    serverHas(7) && h('p', { class: 'hint' }, 'For the phone, install the free ntfy app, subscribe to a topic name only you know, and type it here. The task id, project name and title are then sent to ntfy.sh, an outside service.'),
-    field('Agents running at the same time', max),
-    limit.note,
-    h('p', { class: 'hint' }, 'Extra tasks wait in the queue. Two agents never edit the same project at once, so there is no gain in going above your number of projects.'),
-    h('div', { class: 'row' }, field('Model for tasks set to "Default"', model), v2() && field('Strongest model Auto may pick', autoMax)),
-    v2() && h('p', { class: 'hint' }, 'Auto first asks the cheapest model what kind of task it is (a few seconds, far less than a cent), then uses: Eco (Haiku) for chores like running commands and collecting information, Efficient (Sonnet) for small, clear changes, Optimized (Opus) for features, bugs and plans, and Max (Fable) for design decisions, release work and the hardest problems. You can also pick a level yourself on any task.'),
-    field('Path to the claude program (leave empty to find it automatically)', bin),
-    h('p', { class: 'hint' }, S.meta.claude ? `Using now: ${S.meta.claude}` : 'The claude program was not found.'),
+    h('div', { class: 'set' },
+      h('nav', { class: 'set-tabs', 'aria-label': 'Settings sections' }, panes.map((p) => p.tab)),
+      h('div', { class: 'set-body' }, panes.map((p) => p.el))),
   ], [
     cancelBtn(),
     h('button', { class: 'btn primary', onclick: async () => {
-      await api('PATCH', '/api/settings', { maxAgents: Number(max.value), defaultModel: model.value, claudePath: bin.value, ...(v2() ? { autoMax: autoMax.value } : {}), ...(serverHas(7) ? { notify: notifyBox.checked, ntfyTopic: ntfy.value } : {}) });
+      await api('PATCH', '/api/settings', { maxAgents: Number(max.value), defaultModel: model.value, claudePath: bin.value, dailyBudget: Number(daily.value) || 0, taskBudget: Number(perRun.value) || 0, holdPercent: Number(hold.value) || 0, ...(serverHas(5) ? { usageMode: mode } : {}), ...(serverHas(8) ? { autoSaver: Number(saverAt.value) || 0 } : {}), ...(v2() ? { autoMax: autoMax.value } : {}), ...(serverHas(11) ? { localSizing: localBox.checked, ...(localBox.checked || localModel.value.trim() ? { localModel: localModel.value } : {}) } : {}), ...(serverHas(7) ? { notify: notifyBox.checked, ntfyTopic: ntfy.value } : {}) });
+      ui.onLeave = null;
+      setLook(theme.value, scheme.value);
       closeDialog();
+      toast('Settings saved.');
       refresh();
     } }, 'Save'),
   ]);
+  ui.onLeave = () => showLook(themeChoice(), schemeChoice()); // not saved: the old colours come back
+  $('#dlg').style.width = 'min(820px, calc(100vw - 32px))';
 }
 
 // ---------------------------------------------------------------- saved conversations
@@ -1840,12 +2062,6 @@ function pullRequestDialog(t) {
   $('#dlg').style.width = 'min(640px, calc(100vw - 32px))';
 }
 
-async function setUsageMode(mode) {
-  try { await api('PATCH', '/api/settings', { usageMode: mode }); } catch { /* the error is already shown */ }
-  await refresh().catch(() => {});
-  const m = USAGE_MODES.find((x) => x[0] === chosenMode());
-  toast(steppedDown() ? `Usage mode: ${m[1]}. ${steppedNote()}` : `Usage mode: ${m[1]}. It applies to agents that start from now on.`);
-}
 
 // Reads your Claude limits afresh (one tiny Haiku call) and reloads the
 // numbers. Gives true when it worked.
@@ -1872,11 +2088,9 @@ async function refreshUsage(button) {
   return ok;
 }
 
-// draft: what was typed in the budget boxes, kept when the dialog redraws.
-function usageDialog(draft = {}) {
+function usageDialog() {
   const u = S.usage;
   const s = S.settings;
-  const typed = (key, saved) => (key in draft ? draft[key] : saved > 0 ? String(saved) : '');
   const tile = (label, value, note) => h('div', { class: 'tile' }, h('div', { class: 'tile-label' }, label), h('div', { class: 'tile-value' }, value), note && h('div', { class: 'hint' }, note));
   const limits = [];
   for (const [key, label] of [['five_hour', '5-hour limit'], ['seven_day', 'Weekly limit']]) {
@@ -1891,24 +2105,11 @@ function usageDialog(draft = {}) {
   }
   const rows = Object.entries(u.byProject).sort((a, b) => b[1].month - a[1].month || b[1].all - a[1].all);
   const name = (pid) => (S.projects.find((p) => p.id === pid) || { name: '(removed project)' }).name;
-  const daily = h('input', { type: 'number', min: 0, step: 1, value: typed('daily', s.dailyBudget), placeholder: 'No limit' });
-  const perRun = h('input', { type: 'number', min: 0, step: 0.5, value: typed('perRun', s.taskBudget), placeholder: usageMode() === 'saver' ? `Saver: ${money(u.saverBudget)}` : 'No limit' });
-  const hold = h('input', { type: 'number', min: 0, max: 100, step: 5, value: typed('hold', s.holdPercent), placeholder: 'Never' });
-  const saverAt = h('input', { type: 'number', min: 0, max: 100, step: 5, value: typed('saverAt', u.autoSaver), placeholder: 'Never' });
-  const redraw = () => usageDialog({ daily: daily.value, perRun: perRun.value, hold: hold.value, saverAt: saverAt.value });
   // For when you know the limits changed (a reset, or heavy use in VS Code).
   const refreshBtn = serverHas(3) && h('button', { class: 'btn small', title: 'Read your Claude limits again now', onclick: async () => {
-    if (await refreshUsage(refreshBtn) && $('#dlg').open && $('#dlg').contains(refreshBtn)) redraw();
+    if (await refreshUsage(refreshBtn) && $('#dlg').open && $('#dlg').contains(refreshBtn)) usageDialog();
   } }, 'Refresh');
 
-  const modeBox = serverHas(5) && h('div', null,
-    h('div', { class: 'sect-title' }, 'Usage mode'),
-    h('div', { class: 'modes' }, USAGE_MODES.map(([key, label, about]) => h('label', { class: `mode-row${chosenMode() === key ? ' on' : ''}` },
-      h('input', { type: 'radio', name: 'usage-mode', checked: chosenMode() === key, onchange: async () => { await setUsageMode(key); redraw(); } }),
-      h('strong', null, label),
-      h('span', { class: 'hint' }, about)))),
-    steppedDown() && h('p', { class: 'hint', style: 'margin-top:8px' }, h('strong', null, steppedNote())),
-    h('p', { class: 'hint', style: 'margin-top:8px' }, 'In Saver and Balanced, agents also start by how much of your 5-hour limit they are likely to take, not just by how many are running: a new one starts only if it fits under the pause level below, next to those already running. In every mode, an agent that a limit cuts off waits for the reset and then continues by itself.'));
   const typical = serverHas(5) && u.typical && h('div', null,
     h('div', { class: 'sect-title' }, 'What one agent run usually takes'),
     h('div', { class: 'md' }, h('div', { class: 'table' }, h('table', { class: 'usage-table' },
@@ -1920,9 +2121,8 @@ function usageDialog(draft = {}) {
         h('td', null, r.runs ? `your last ${plural(r.runs, 'run')}` : 'a starting guess')))))),
     h('p', { class: 'hint', style: 'margin-top:8px' }, `The dashboard uses these to decide how many agents fit at once. They are learned from your own runs: the usage figure is one that three runs in four stay under, and one dollar of agent work is counted as about ${u.rate.toFixed(1)}% of your 5-hour limit.`));
 
-  showDialog('Usage and budgets', [
+  showDialog('Usage', [
     u.hold && h('div', { class: 'banner bad', style: 'border-radius:8px; border:0' }, u.hold),
-    modeBox,
     h('div', { class: 'tiles' },
       tile('Today', money(u.totals.today), s.dailyBudget > 0 ? `of ${money(s.dailyBudget)} daily limit` : null),
       tile('This week', money(u.totals.week)),
@@ -1939,21 +2139,11 @@ function usageDialog(draft = {}) {
       h('div', { class: 'md' }, h('div', { class: 'table' }, h('table', { class: 'usage-table' },
         h('tr', null, ['Project', 'Today', 'This week', 'This month', 'Runs'].map((c) => h('th', null, c))),
         rows.map(([pid, r]) => h('tr', null, h('td', null, name(pid)), h('td', null, money(r.today)), h('td', null, money(r.week)), h('td', null, money(r.month)), h('td', null, r.runs))))))) : null,
-    h('div', { class: 'stack' },
-      h('div', { class: 'sect-title' }, 'Budgets'),
-      h('div', { class: 'row' },
-        field('Daily spend limit ($)', daily),
-        field('Spend limit for one agent run ($)', perRun)),
-      field('Pause new agents when a plan limit is this full (%)', hold),
-      serverHas(8) && field('Switch to Saver by itself when the 5-hour limit is this full (%)', saverAt),
-      h('p', { class: 'hint' }, 'Leave a box empty for no limit. When the daily limit or the plan-limit pause is hit, queued tasks wait and start again by themselves; running agents finish. A run that hits its own limit stops and lands in Needs review. Dollar amounts are what the runs would cost at API prices. On a Claude subscription you are not billed these amounts; there the plan limits are what matter.')),
+    serverHas(5) && h('p', { class: 'hint' }, `Usage mode: ${USAGE_MODES.find((m) => m[0] === chosenMode())[1]}. ${steppedDown() ? steppedNote() : ''}`),
+    h('p', { class: 'hint' }, 'Dollar amounts are what the runs would cost at API prices. On a Claude subscription you are not billed these amounts.'),
   ], [
-    cancelBtn(),
-    h('button', { class: 'btn primary', onclick: async () => {
-      await api('PATCH', '/api/settings', { dailyBudget: Number(daily.value) || 0, taskBudget: Number(perRun.value) || 0, holdPercent: Number(hold.value) || 0, ...(serverHas(8) ? { autoSaver: Number(saverAt.value) || 0 } : {}) });
-      closeDialog();
-      refresh();
-    } }, 'Save'),
+    h('button', { class: 'btn', onclick: () => settingsDialog('Spending limits') }, 'Change limits'),
+    h('button', { class: 'btn primary', onclick: closeDialog }, 'Close'),
   ]);
 }
 
@@ -2016,7 +2206,7 @@ function planDialog(plan) {
     plan.order.map((id, i) => {
       const r = rows.get(id);
       const on = plan.on.has(id);
-      const models = TIERS.filter((x) => r.models[x[2]]).map((x) => `${r.models[x[2]]} ${MODEL_NAME[x[2]]}`).join(', ');
+      const models = TIERS.filter((x) => r.models[x[2]]).map((x) => `${r.models[x[2]]} ${MODEL_NAME[x[2]]}`).concat(r.models.local ? `${r.models.local} Local` : []).join(', ');
       return h('tr', { class: on ? '' : 'off' },
         h('td', null, h('label', { class: 'cp-link' },
           h('input', { type: 'checkbox', checked: on, onchange: (e) => { if (e.target.checked) plan.on.add(id); else plan.on.delete(id); redraw(); } }), name(id))),
@@ -2083,7 +2273,7 @@ function planDialog(plan) {
       h('button', { class: 'btn small', onclick: () => { plan.on = new Set(); redraw(); } }, 'Untick all')),
     field('How waiting tasks start', order),
     h('p', { class: 'hint' }, 'With "One project after another", agents finish all waiting tasks of one project before they begin the next, so a limit that runs out does not leave every project half done. A second project starts next to the first only when both fit in what is free. Without an order from you, the smallest project goes first.'),
-    h('p', { class: 'hint' }, `These are rough estimates from your own past runs on each model (see Usage and budgets). They count the 5-hour limit only, and your own Claude sessions use the same limit.${guessed ? ` Auto has not looked at ${plural(guessed, 'task')} yet, so the model is a guess from the wording.` : ''}${week && !week.reset && week.pct >= 70 ? ` Your weekly limit is ${week.pct}% used, which can stop agents earlier.` : ''}`),
+    h('p', { class: 'hint' }, `These are rough estimates from your own past runs on each model (see Usage). They count the 5-hour limit only, and your own Claude sessions use the same limit.${guessed ? ` Auto has not looked at ${plural(guessed, 'task')} yet, so the model is a guess from the wording.` : ''}${week && !week.reset && week.pct >= 70 ? ` Your weekly limit is ${week.pct}% used, which can stop agents earlier.` : ''}`),
   ], [
     cancelBtn(),
     h('button', { class: 'btn primary', disabled: !picked.length, onclick: async () => {
@@ -2099,17 +2289,28 @@ function planDialog(plan) {
 // ---------------------------------------------------------------- wiring
 
 $('#btn-new').addEventListener('click', newTaskDialog);
-$('#btn-link').addEventListener('click', () => linkDialog());
-$('#btn-settings').addEventListener('click', settingsDialog);
+$('#btn-settings').addEventListener('click', () => settingsDialog());
+$('#btn-usage').addEventListener('click', () => usageDialog());
 $('#btn-suggest').addEventListener('click', suggestDialog);
 $('#btn-plan').addEventListener('click', () => planDialog());
-$('#btn-theme').addEventListener('click', () => setTheme(themeNow() === 'dark' ? 'light' : 'dark'));
-matchMedia('(prefers-color-scheme: dark)').addEventListener('change', paintTheme);
-paintTheme();
-$('#usage-mode').addEventListener('change', (e) => setUsageMode(e.target.value));
-$('#dlg').addEventListener('close', () => { ui.onState = null; });
+$('#btn-theme').addEventListener('click', () => setLook(themeNow() === 'dark' ? 'light' : 'dark', schemeChoice()));
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => showLook(themeChoice(), schemeChoice()));
+showLook(themeChoice(), schemeChoice());
+$('#dlg').addEventListener('close', () => { ui.onState = null; leaveDialog(); });
 $('#usage').addEventListener('click', () => usageDialog());
-$('#usage-refresh').addEventListener('click', (e) => refreshUsage(e.currentTarget));
+$('#search').addEventListener('input', (e) => { ui.query = e.target.value; renderBoard(); });
+// The More menu: closes on a choice, a click elsewhere, or Escape.
+{
+  const button = $('#btn-more');
+  const menu = $('#more');
+  const wrap = $('.more-wrap');
+  const show = (on) => { menu.hidden = !on; button.setAttribute('aria-expanded', String(on)); };
+  button.addEventListener('click', () => show(menu.hidden));
+  menu.addEventListener('click', (e) => { if (e.target.closest('button')) show(false); });
+  document.addEventListener('click', (e) => { if (!wrap.contains(e.target)) show(false); });
+  wrap.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !menu.hidden) { e.stopPropagation(); show(false); button.focus(); } });
+  wrap.addEventListener('focusout', (e) => { if (e.relatedTarget && !wrap.contains(e.relatedTarget)) show(false); });
+}
 $('#btn-refresh').addEventListener('click', () => refresh(true).then(() => toast('Project info refreshed.')).catch(() => {}));
 $('#proj-sort').replaceChildren(...PROJECT_SORTS.map(([v, label]) => h('option', { value: v }, label)));
 $('#proj-sort').value = projSort();
